@@ -14,16 +14,18 @@ python3 run.py "DURHAM COUNTY"
 ## What It Does
 
 1. **Reads** parcel shapefile: `~/Desktop/DURHAM_COUNTY/County Shapefiles/nc_durham_parcels_poly.shp`
-2. **Converts** to GeoJSON with geopandas (auto-reprojects to WGS84 if needed)
-3. **Compresses** with gzip if file > 50MB (keeps uncompressed version if < 50MB)
-4. **Uploads** to: `PlottingTool/static/data/durham_parcels.geojson` or `.geojson.gz`
-5. **Commits** with message: `"feat: add Durham County parcel boundaries layer"`
+2. **Converts** straight to a **PMTiles vector tileset** (layer `parcels`, geometry only, reprojected to EPSG:4326)
+3. **Compresses** internally: gzip tiles + per-zoom `SIMPLIFICATION=4` (lossless at display resolution), minzoom 6 / maxzoom 15
+4. **Writes** to: `PlottingTool/static/data/durham_parcels.pmtiles`
+5. **Commits** with message: `"feat: add Durham County parcel boundaries layer (pmtiles)"`
 6. **Pushes** to `origin/master`
+
+The plotting tool renders parcel boundaries as PMTiles (vector tiles), not GeoJSON, so this is the drop-in format it expects.
 
 ## Output
 
 ```
-✅ Parcel Boundaries Upload
+✅ Parcel Boundaries PMTiles
 ✅ Git Push
 ✅ Parcel boundaries uploaded and pushed to master!
 ```
@@ -31,5 +33,5 @@ python3 run.py "DURHAM COUNTY"
 ## Requirements
 
 - Parcel shapefile must exist: `~/Desktop/{COUNTY_COUNTY}/County Shapefiles/nc_{county}_parcels_poly.shp`
-- geopandas installed: `pip install geopandas`
+- `geopandas` + `pyogrio` with the PMTiles driver (GDAL ≥ 3.8): `pip install 'pyogrio>=0.8' geopandas`
 - Git repository configured

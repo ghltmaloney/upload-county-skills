@@ -1,40 +1,43 @@
-# Skill 12: Upload County Data to PlottingTool
+# Skill 12: Upload County Data to PlottingTool (PMTiles)
 
-Converts all county GIS data (shapefiles, GeoJSON) to standardized GeoJSON format and uploads to the PlottingTool mapping interface. Automatically commits and pushes to git main/master.
+Converts a county's GIS layers straight to **PMTiles vector tilesets** and pushes them to the PlottingTool mapping interface. The plotting tool serves every map layer as PMTiles (vector tiles), **not** GeoJSON, so this produces drop-in `.pmtiles` files. Automatically commits and pushes to git master.
 
 ## Overview
 
 - **Input:** County name (e.g., "ALEXANDER COUNTY")
-- **Output:** GeoJSON files in PlottingTool `static/data/` folder + git push
-- **Time:** ~2-5 minutes per county
+- **Output:** `.pmtiles` files in PlottingTool `static/data/` folder + git push
+- **Time:** ~1-3 minutes per county
 - **Status:** Fully automated ✅
 
 ## What It Does
 
-1. Converts all county GIS layers from shapefiles to GeoJSON
-2. Merges multiple FEMA shapefiles into single layer
-3. Uploads to PlottingTool static/data directory
-4. Stages, commits, and pushes changes to git main/master
+1. Converts each county GIS layer from a shapefile directly to PMTiles
+2. Reprojects to EPSG:4326, keeps only the fields the map needs
+3. gzip-compresses tiles with per-zoom simplification (lossless on screen)
+4. Stages, commits, and pushes the `.pmtiles` to git master
 
 ## Layers Uploaded
 
-| Layer | Source | Format | Output File |
-|-------|--------|--------|-------------|
-| County Boundaries | County Boundaries/ | SHP → GeoJSON | `{county}_county_boundaries.geojson` |
-| Wetlands | County Wetlands/ | SHP → GeoJSON | `{county}_wetlands.geojson` |
-| FEMA Flood Zones | FEMA/ | Multiple SHP → merged GeoJSON | `{county}_fema_flood.geojson` |
-| Soil Map | County Soil/ | GeoJSON (copied) | `{county}_soil.geojson` |
-| Parcel Boundaries | County Shapefiles/ | SHP → GeoJSON | `{county}_parcels.geojson` |
-| Sewer Lines/Manholes | Sewer Lines and Manholes/ | SHP or GeoJSON (optional) | `{county}_sewer.geojson` |
-| Elevation Contours | County Contours/ | SHP → GeoJSON | `{county}_contours.geojson` |
+Every tile is EPSG:4326, minzoom 6, gzip + `SIMPLIFICATION=4`.
+
+| Layer | Source | Output File | MVT layer | Fields kept | maxzoom |
+|-------|--------|-------------|-----------|-------------|---------|
+| Parcel Boundaries | County Shapefiles/ | `{county}_parcels.pmtiles` | `parcels` | (geometry) | 15 |
+| Wetlands | County Wetlands/ | `{county}_wetlands.pmtiles` | `wetlands` | (geometry) | 14 |
+| Soil Map | County Soil/ (SSURGO soilmu_a) | `{county}_soil.pmtiles` | `soil` | `MUSYM` | 14 |
+| FEMA Flood Areas | FEMA/V_E_FLD_HAZ_AR | `{county}_v_e_fld_haz_ar.pmtiles` | `fema_area` | `ZONE_LID_V`, `SFHA_TF` | 14 |
+| FEMA Flood Lines | FEMA/V_E_FLD_HAZ_LN | `{county}_v_e_fld_haz_ln.pmtiles` | `fema_lines` | (geometry) | 14 |
+| Elevation Contours | County Contours/ | `{county}_contours.pmtiles` | `contours` | `elevation` | 14 |
+
+> County boundaries and sewer are **not** produced here: the app draws county outlines from a single state-wide layer, and sewer is served from the database, not as a map tile.
 
 ## Requirements
 
 - Python 3.6+
-- `geopandas` library (for shapefile conversion)
+- `geopandas` + **`pyogrio` built with the PMTiles driver** (GDAL ≥ 3.8). Verify: `python3 -c "import pyogrio; print('PMTiles' in pyogrio.list_drivers())"`
 - `git` CLI available
 - PlottingTool repository cloned and accessible
-- All previous skills (1-11) must have been run for the county
+- The county's shapefiles already downloaded (skills 1-11)
 
 ## Installation
 

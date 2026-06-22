@@ -1,547 +1,287 @@
 #!/usr/bin/env python3
 """
-Skill 12: Upload County Data to PlottingTool
+Skill 12: Upload County Data to PlottingTool (PMTiles)
 
-Converts all county GIS data (shapefiles, GeoJSON) to standardized GeoJSON format
-and uploads to PlottingTool static/data folder. Updates git and pushes to main/master.
+Converts a county's GIS layers straight to PMTiles vector tilesets and pushes
+them to master. The plotting tool serves every map layer as PMTiles (vector
+tiles), NOT GeoJSON, so each layer is written in the exact drop-in format the
+app expects:
+
+    layer            file                              mvt layer     fields        maxzoom
+    ---------------- --------------------------------- ------------- ------------- -------
+    parcels          {c}_parcels.pmtiles               parcels       (geometry)    15
+    wetlands         {c}_wetlands.pmtiles              wetlands      (geometry)    14
+    soil             {c}_soil.pmtiles                  soil          MUSYM         14
+    FEMA areas       {c}_v_e_fld_haz_ar.pmtiles        fema_area     ZONE_LID_V,SFHA_TF  14
+    FEMA lines       {c}_v_e_fld_haz_ln.pmtiles        fema_lines    (geometry)    14
+    contours         {c}_contours.pmtiles              contours      elevation     14
+
+All tiles are EPSG:4326, gzip-compressed, with per-zoom simplification
+(lossless at display resolution). County boundaries and sewer are NOT produced
+here: the app draws county outlines from the single state-wide layer, and
+sewer is served from the database, not as a map tile.
 
 Usage:
     python3 run.py "[COUNTY_NAME]"
 
-Example:
-    python3 run.py "ALEXANDER COUNTY"
-
-Output:
-    - Uploads GeoJSON layers to /home/artie/.openclaw/workspace/projects/PlottingTool/static/data/
-    - Commits and pushes to git main/master
+Requirements:
+    - pyogrio with the PMTiles driver (GDAL >= 3.8) + geopandas
 """
 
 import sys
 import os
-import json
-import glob
-import shutil
 import subprocess
 from pathlib import Path
-from datetime import datetime
 
 try:
     import geopandas as gpd
+    import pyogrio
 except ImportError:
-    print("❌ geopandas required. Install with: pip install geopandas")
+    print("❌ geopandas + pyogrio (with PMTiles driver) required. "
+          "Install with: pip install 'pyogrio>=0.8' geopandas")
     sys.exit(1)
 
 
+# ---------------------------------------------------------------------------
+# Shared PMTiles writer — the single source of truth for the tile format.
+# ---------------------------------------------------------------------------
+def write_pmtiles(gdf, out_path, layer, keep_fields, maxzoom=14):
+    """Write a GeoDataFrame as a drop-in plotting-tool PMTiles layer.
+
+    * reproject to EPSG:4326
+    * drop null/empty geometry
+    * keep only `keep_fields` (+ geometry)
+    * gzip tiles + per-zoom SIMPLIFICATION=4 (sub-pixel, lossless on screen)
+    * minzoom 6, maxzoom `maxzoom`
+
+    Returns the number of features written (0 if nothing valid).
+    """
+    if gdf.crs is not None and gdf.crs.to_epsg() != 4326:
+        gdf = gdf.to_crs(4326)
+    gdf = gdf[gdf.geometry.notna() & ~gdf.geometry.is_empty]
+    if len(gdf) == 0:
+        return 0
+    gname = gdf.geometry.name
+    cols = [c for c in keep_fields if c in gdf.columns] + [gname]
+    gdf = gdf[cols].copy()
+
+    tmp = str(out_path) + ".tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    pyogrio.write_dataframe(
+        gdf, tmp, driver="PMTiles", layer=layer,
+        dataset_options={"MINZOOM": "6", "MAXZOOM": str(maxzoom), "SIMPLIFICATION": "4"},
+    )
+    os.replace(tmp, str(out_path))
+    return len(gdf)
+
+
 def get_county_folder(county_name):
-    """Get county folder path (uses underscores, not spaces, with _COUNTY suffix)"""
+    """Get county folder path (uppercase, underscores, _COUNTY suffix)."""
     county_folder_name = county_name.upper().replace(' ', '_')
     if not county_folder_name.endswith('_COUNTY'):
         county_folder_name += '_COUNTY'
     return Path.home() / "Desktop" / county_folder_name
 
 
-def convert_shapefile_to_geojson(shapefile_path, output_path):
-    """Convert shapefile to GeoJSON"""
+def county_slug(county_name):
+    """File slug: lowercase, no spaces, no _COUNTY (e.g. 'newhanover')."""
+    return county_name.replace(" COUNTY", "").replace("_COUNTY", "").replace(" ", "").lower()
+
+
+def _layer_done(out_file, layer, n):
+    size_mb = out_file.stat().st_size / (1024**2)
+    print(f"   ✓ {out_file.name} (layer '{layer}', {n:,} features, {size_mb:.1f} MB)")
+
+
+# ---------------------------------------------------------------------------
+# Per-layer builders
+# ---------------------------------------------------------------------------
+def upload_wetlands(county_name, data_dir):
+    print("🌿 Wetlands...")
+    folder = get_county_folder(county_name)
+    slug = county_slug(county_name)
+    part = county_name.split()[0].lower()
+    shp = folder / "County Wetlands" / f"{part}_county_wetlands.shp"
+    if not shp.exists():
+        print(f"   ⚠️ Wetlands shapefile not found: {shp}")
+        return False
     try:
-        gdf = gpd.read_file(shapefile_path)
-
-        # Ensure WGS84
-        if gdf.crs and gdf.crs.to_epsg() != 4326:
-            gdf = gdf.to_crs(epsg=4326)
-
-        gdf.to_file(output_path, driver='GeoJSON')
+        gdf = gpd.read_file(str(shp))
+        out = data_dir / f"{slug}_wetlands.pmtiles"
+        n = write_pmtiles(gdf, out, layer="wetlands", keep_fields=[], maxzoom=14)
+        if n == 0:
+            print("   ⚠️ No valid wetlands geometry")
+            return False
+        _layer_done(out, "wetlands", n)
         return True
     except Exception as e:
-        print(f"   ⚠️ Error converting {shapefile_path}: {e}")
+        print(f"   ❌ Error: {e}")
         return False
 
 
-def upload_county_boundaries(county_name, plotting_tool_data_dir):
-    """Upload county boundaries layer"""
-    print(f"📍 Uploading County Boundaries...")
-
-    county_folder = get_county_folder(county_name)
-    # Handle both "ALAMANCE COUNTY" (space) and "ALAMANCE_COUNTY" (underscore) naming
-    county_clean = county_name.replace(" COUNTY", "").replace("_COUNTY", "").replace(" ", "").lower()
-    county_part = county_name.split()[0].lower()  # Get just first word for filenames
-
-    boundaries_dir = county_folder / "County Boundaries"
-    shapefile = boundaries_dir / f"{county_part}_county_boundary.shp"
-
-    if not shapefile.exists():
-        print(f"   ⚠️ Boundaries shapefile not found: {shapefile}")
-        return False
-
-    output_file = plotting_tool_data_dir / f"{county_clean}_boundaries.geojson"
-
-    if convert_shapefile_to_geojson(str(shapefile), str(output_file)):
-        print(f"   ✓ Saved: {output_file.name}")
-        return True
-    return False
+def _find_shp(root, stem):
+    for shp in root.glob("**/*.shp"):
+        if shp.stem.lower() == stem:
+            return shp
+    return None
 
 
-def upload_wetlands(county_name, plotting_tool_data_dir):
-    """Upload wetlands layer"""
-    print(f"🌿 Uploading Wetlands...")
-
-    county_folder = get_county_folder(county_name)
-    # Handle both "ALAMANCE COUNTY" (space) and "ALAMANCE_COUNTY" (underscore) naming
-    county_clean = county_name.replace(" COUNTY", "").replace("_COUNTY", "").replace(" ", "").lower()
-    county_part = county_name.split()[0].lower()  # Get just first word for filenames
-
-    wetlands_dir = county_folder / "County Wetlands"
-    shapefile = wetlands_dir / f"{county_part}_county_wetlands.shp"
-
-    if not shapefile.exists():
-        print(f"   ⚠️ Wetlands shapefile not found: {shapefile}")
-        return False
-
-    output_file = plotting_tool_data_dir / f"{county_clean}_wetlands.geojson"
-
-    if convert_shapefile_to_geojson(str(shapefile), str(output_file)):
-        print(f"   ✓ Saved: {output_file.name}")
-        return True
-    return False
-
-
-def upload_fema_layers(county_name, plotting_tool_data_dir):
-    """Upload individual FEMA flood data shapefiles as separate GeoJSON files (like Lee County)"""
-    print(f"🌊 Uploading FEMA Flood Data...")
-
-    county_folder = get_county_folder(county_name)
-    # Handle both "ALAMANCE COUNTY" (space) and "ALAMANCE_COUNTY" (underscore) naming
-    county_clean = county_name.replace(" COUNTY", "").replace("_COUNTY", "").replace(" ", "").lower()
-
-    fema_dir = county_folder / "FEMA"
-
+def upload_fema_layers(county_name, data_dir):
+    print("🌊 FEMA Flood...")
+    folder = get_county_folder(county_name)
+    slug = county_slug(county_name)
+    fema_dir = folder / "FEMA"
     if not fema_dir.exists():
         print(f"   ⚠️ FEMA folder not found: {fema_dir}")
         return False
 
-    # Find all shapefiles in FEMA directory
-    shapefiles = list(fema_dir.glob("**/*.shp"))
-
-    if not shapefiles:
-        print(f"   ⚠️ No shapefiles found in FEMA folder")
-        return False
-
-    print(f"   Found {len(shapefiles)} FEMA shapefiles, converting individually...")
-
-    success_count = 0
-
-    for shapefile in shapefiles:
-        try:
-            gdf = gpd.read_file(str(shapefile))
-
-            # Skip empty shapefiles (no features)
-            if len(gdf) == 0:
-                print(f"   ⊘ {shapefile.name}: empty (0 features, skipped)")
-                continue
-
-            if gdf.crs and gdf.crs.to_epsg() != 4326:
-                gdf = gdf.to_crs(epsg=4326)
-
-            # Create individual output file named after the shapefile
-            base_name = shapefile.stem.lower()
-            output_file = plotting_tool_data_dir / f"{county_clean}_{base_name}.geojson"
-
-            gdf.to_file(output_file, driver='GeoJSON')
-
-            # Validate that GeoJSON has features
-            with open(output_file) as f:
-                data = json.load(f)
-                feature_count = len(data.get('features', []))
-                if feature_count == 0:
-                    print(f"   ⊘ {output_file.name}: empty GeoJSON (0 features, skipped)")
-                    output_file.unlink()
-                    continue
-
-            # Compress if file is over 50MB (to keep under 100MB when compressed)
-            file_size_mb = output_file.stat().st_size / (1024**2)
-            if file_size_mb > 50:
-                try:
-                    import subprocess
-                    subprocess.run(["gzip", "-k", str(output_file)], check=True, capture_output=True)
-                    gz_file = output_file.with_suffix('.geojson.gz')
-                    gz_size = gz_file.stat().st_size / (1024**2)
-                    print(f"   ✓ {gz_file.name} ({len(gdf)} features, {gz_size:.1f} MB compressed)")
-                    # Remove uncompressed version
-                    output_file.unlink()
-                except Exception as e:
-                    print(f"   ⚠️ Compression failed: {e}")
-            else:
-                print(f"   ✓ {output_file.name} ({len(gdf)} features, {file_size_mb:.1f} MB)")
-
-            success_count += 1
-
-        except Exception as e:
-            print(f"   ⚠️ Error processing {shapefile.name}: {e}")
+    jobs = [
+        ("v_e_fld_haz_ar", "fema_area",  ["ZONE_LID_V", "SFHA_TF"]),
+        ("v_e_fld_haz_ln", "fema_lines", []),
+    ]
+    any_ok = False
+    for stem, layer, keep in jobs:
+        shp = _find_shp(fema_dir, stem)
+        if not shp:
+            print(f"   ⊘ {stem}.shp not found, skipping")
             continue
+        try:
+            gdf = gpd.read_file(str(shp))
+            if "ZONE_LID_VALUE" in gdf.columns and "ZONE_LID_V" not in gdf.columns:
+                gdf = gdf.rename(columns={"ZONE_LID_VALUE": "ZONE_LID_V"})
+            out = data_dir / f"{slug}_{stem}.pmtiles"
+            n = write_pmtiles(gdf, out, layer=layer, keep_fields=keep, maxzoom=14)
+            if n == 0:
+                print(f"   ⊘ {out.name}: no features")
+                continue
+            _layer_done(out, layer, n)
+            any_ok = True
+        except Exception as e:
+            print(f"   ❌ Error on {shp.name}: {e}")
+    return any_ok
 
-    return success_count > 0
 
-
-def upload_soil_data(county_name, plotting_tool_data_dir):
-    """Upload soil data layers - prioritizes SSURGO polygon shapefiles"""
-    print(f"🌱 Uploading Soil Data...")
-
-    county_folder = get_county_folder(county_name)
-    # Handle both "ALAMANCE COUNTY" (space) and "ALAMANCE_COUNTY" (underscore) naming
-    county_clean = county_name.replace(" COUNTY", "").replace("_COUNTY", "").replace(" ", "").lower()
-
-    soil_dir = county_folder / "County Soil"
-
+def upload_soil_data(county_name, data_dir):
+    print("🌱 Soil...")
+    folder = get_county_folder(county_name)
+    slug = county_slug(county_name)
+    soil_dir = folder / "County Soil"
     if not soil_dir.exists():
         print(f"   ⚠️ Soil folder not found: {soil_dir}")
         return False
 
-    output_file = plotting_tool_data_dir / f"{county_clean}_soil.geojson"
-
-    # Priority 1: Look for SSURGO soil polygon shapefiles (*_s_pol_ar.shp or *_s_pol.shp)
-    ssurgo_patterns = ["*_s_pol_ar.shp", "*_s_pol.shp"]
-    for pattern in ssurgo_patterns:
-        shapefiles = list(soil_dir.glob(pattern))
-        if shapefiles:
-            soil_shp = shapefiles[0]
-            if convert_shapefile_to_geojson(str(soil_shp), str(output_file)):
-                # Validate that the output has features
-                try:
-                    with open(output_file) as f:
-                        data = json.load(f)
-                        feature_count = len(data.get('features', []))
-                        if feature_count > 0:
-                            print(f"   ✓ Saved: {output_file.name} ({feature_count:,} features)")
-                            return True
-                        else:
-                            print(f"   ⚠️ Converted file has no features, removing")
-                            output_file.unlink()
-                except Exception as e:
-                    print(f"   ⚠️ Error validating output: {e}")
-                    if output_file.exists():
-                        output_file.unlink()
-
-    # Priority 2: Look for non-empty GeoJSON files
-    geojson_files = list(soil_dir.glob("*.geojson"))
-    for soil_file in geojson_files:
-        try:
-            with open(soil_file) as f:
-                data = json.load(f)
-                feature_count = len(data.get('features', []))
-                if feature_count > 0:
-                    shutil.copy(str(soil_file), str(output_file))
-                    print(f"   ✓ Saved: {output_file.name} ({feature_count:,} features)")
-                    return True
-        except Exception as e:
-            print(f"   ⚠️ Skipping {soil_file.name}: {e}")
+    # SSURGO soil map-unit polygons carry the MUSYM code the map colours by.
+    candidates = []
+    for pat in ["soilmu_a_*.shp", "soilmu*a*.shp", "*_s_pol_ar.shp", "*mupolygon*.shp", "*.shp"]:
+        candidates += list(soil_dir.glob("**/" + pat))
+    seen = set()
+    for shp in candidates:
+        if shp in seen:
             continue
-
-    # Priority 3: Convert SSURGO mupolygon shapefiles (soilmu_*_nc*.shp) - only if they have MUSYM
-    mupolygon_patterns = ["soilmu*_a*.shp", "*mupolygon*.shp"]
-    for pattern in mupolygon_patterns:
-        shapefiles = list(soil_dir.glob(pattern))
-        for soil_shp in shapefiles:
-            if convert_shapefile_to_geojson(str(soil_shp), str(output_file)):
-                # Check if output has MUSYM attribute (required for proper styling)
-                try:
-                    with open(output_file) as f:
-                        data = json.load(f)
-                        features = data.get('features', [])
-                        feature_count = len(features)
-
-                        # Check first feature for MUSYM attribute
-                        has_musym = False
-                        if features and 'properties' in features[0]:
-                            has_musym = 'MUSYM' in features[0]['properties']
-
-                        if feature_count > 0 and has_musym:
-                            print(f"   ✓ Saved: {output_file.name} ({feature_count:,} features with MUSYM)")
-                            return True
-                        else:
-                            print(f"   ⚠️ {soil_shp.name}: {feature_count} features but no MUSYM attribute (incomplete SSURGO data)")
-                            output_file.unlink()
-                except Exception as e:
-                    print(f"   ⚠️ Error validating {soil_shp.name}: {e}")
-                    if output_file.exists():
-                        output_file.unlink()
-                    continue
-
-    print(f"   ⚠️ No SSURGO soil data with MUSYM classification found in {soil_dir}")
-    print(f"      (Requires complete soilmu_*_nc*.shp files with MUSYM attribute)")
-    return False
-
-
-def document_soil_colors(county_name, plotting_tool_data_dir):
-    """Document MUSYM color palette for reference (supports dynamic mapping in map)."""
-    try:
-        county_clean = county_name.replace(" COUNTY", "").replace("_COUNTY", "").replace(" ", "").lower()
-        soil_file = plotting_tool_data_dir / f"{county_clean}_soil.geojson"
-
-        if not soil_file.exists():
-            return False
-
-        # Color palette for MUSYM codes (based on first letter)
-        color_palette = {
-            'A': '#A0826D', 'B': '#8B6F47', 'C': '#CD853F', 'D': '#D2B48C', 'E': '#DAA520',
-            'F': '#F4A460', 'G': '#CD9B1D', 'H': '#5F9EA0', 'I': '#FFB6C1', 'L': '#D2B48C',
-            'M': '#B8860B', 'N': '#8B8B83', 'P': '#9370DB', 'R': '#A0522D', 'S': '#D3D3D3',
-            'T': '#DEB887', 'U': '#C9A961', 'V': '#DAA520', 'W': '#87CEEB', 'Y': '#F0E68C'
-        }
-
-        # Read unique MUSYM codes from soil data
-        with open(soil_file) as f:
-            data = json.load(f)
-            musym_codes = set()
-            for feature in data.get('features', []):
-                musym = feature.get('properties', {}).get('MUSYM')
-                if musym:
-                    musym_codes.add(musym)
-
-        if not musym_codes:
-            return False
-
-        # Create reference document
-        ref_file = plotting_tool_data_dir / f"{county_clean}_soil_colors.json"
-        soil_colors = {}
-        for musym in sorted(musym_codes):
-            soil_colors[musym] = color_palette.get(musym[0], '#D2B48C')
-
-        with open(ref_file, 'w') as f:
-            json.dump({
-                'county': county_name,
-                'musym_color_map': soil_colors,
-                'note': 'Colors generated dynamically by first letter of MUSYM code',
-                'palette': color_palette
-            }, f, indent=2)
-
-        return True
-    except Exception as e:
-        return False
-
-
-def upload_parcel_boundaries(county_name, plotting_tool_data_dir):
-    """Upload parcel boundaries layer"""
-    print(f"📦 Uploading Parcel Boundaries...")
-
-    county_folder = get_county_folder(county_name)
-    # Handle both "ALAMANCE COUNTY" (space) and "ALAMANCE_COUNTY" (underscore) naming
-    county_clean = county_name.replace(" COUNTY", "").replace("_COUNTY", "").replace(" ", "").lower()
-    county_part = county_name.split()[0].lower()  # Get just first word for filenames
-
-    shapefiles_dir = county_folder / "County Shapefiles"
-    shapefile = shapefiles_dir / f"nc_{county_part}_parcels_poly.shp"
-
-    if not shapefile.exists():
-        print(f"   ⚠️ Parcel shapefile not found: {shapefile}")
-        return False
-
-    output_file = plotting_tool_data_dir / f"{county_clean}_parcels.geojson"
-
-    if convert_shapefile_to_geojson(str(shapefile), str(output_file)):
-        # Compress if file is over 50MB (to keep under 100MB when compressed)
-        file_size_mb = output_file.stat().st_size / (1024**2)
-        if file_size_mb > 50:
-            try:
-                import subprocess
-                subprocess.run(["gzip", "-k", str(output_file)], check=True, capture_output=True)
-                gz_file = output_file.with_suffix('.geojson.gz')
-                gz_size = gz_file.stat().st_size / (1024**2)
-                print(f"   ✓ {gz_file.name} ({gz_size:.1f} MB compressed)")
-                # Remove uncompressed version
-                output_file.unlink()
-            except Exception as e:
-                print(f"   ⚠️ Compression failed: {e}")
-                print(f"   ✓ Saved uncompressed: {output_file.name}")
-        else:
-            print(f"   ✓ Saved: {output_file.name}")
-        return True
-    return False
-
-
-def upload_sewer_data(county_name, plotting_tool_data_dir):
-    """Upload sewer lines and manholes layer"""
-    print(f"🚰 Uploading Sewer Data...")
-
-    county_folder = get_county_folder(county_name)
-    # Handle both "ALAMANCE COUNTY" (space) and "ALAMANCE_COUNTY" (underscore) naming
-    county_clean = county_name.replace(" COUNTY", "").replace("_COUNTY", "").replace(" ", "").lower()
-
-    sewer_dir = county_folder / "Sewer Lines and Manholes"
-
-    if not sewer_dir.exists():
-        print(f"   ⚠️ Sewer folder not found, skipping")
-        return True  # Not an error, just skip
-
-    # Check if folder is empty
-    files = list(sewer_dir.glob("*"))
-    if not files:
-        print(f"   ⚠️ Sewer folder is empty, skipping")
-        return True
-
-    # Look for shapefiles or GeoJSON
-    shapefiles = list(sewer_dir.glob("*.shp"))
-    geojson_files = list(sewer_dir.glob("*.geojson"))
-
-    if geojson_files:
-        # Copy GeoJSON
-        sewer_file = geojson_files[0]
-        output_file = plotting_tool_data_dir / f"{county_clean}_sewer.geojson"
-        shutil.copy(str(sewer_file), str(output_file))
-        print(f"   ✓ Saved: {output_file.name}")
-        return True
-
-    elif shapefiles:
-        # Convert shapefile
-        shapefile = shapefiles[0]
-        output_file = plotting_tool_data_dir / f"{county_clean}_sewer.geojson"
-        if convert_shapefile_to_geojson(str(shapefile), str(output_file)):
-            print(f"   ✓ Saved: {output_file.name}")
+        seen.add(shp)
+        try:
+            info = pyogrio.read_info(str(shp))
+            if "MUSYM" not in info["fields"]:
+                continue
+            gdf = gpd.read_file(str(shp))
+            out = data_dir / f"{slug}_soil.pmtiles"
+            n = write_pmtiles(gdf, out, layer="soil", keep_fields=["MUSYM"], maxzoom=14)
+            if n == 0:
+                continue
+            _layer_done(out, "soil", n)
             return True
+        except Exception as e:
+            print(f"   ⚠️ {shp.name}: {e}")
+    print("   ⚠️ No SSURGO soil shapefile with MUSYM found")
+    return False
 
-    print(f"   ⚠️ No sewer data files found, skipping")
-    return True
 
-
-def upload_contours(county_name, plotting_tool_data_dir):
-    """Upload contours/elevation layer - Skill 11 pre-simplifies shapefile, we convert & compress"""
-    print(f"⛰️ Uploading Contours/Elevation...")
-
-    county_folder = get_county_folder(county_name)
-    county_clean = county_name.replace(" COUNTY", "").replace("_COUNTY", "").replace(" ", "").lower()
-    county_folder_name = county_name.upper().replace(' ', '_')
-    county_part = county_name.split()[0].lower()  # Get just first word for filenames
-
-    contours_dir = county_folder / "County Contours"
-    shapefile = contours_dir / f"{county_part.upper()}_5ft_Contours.shp"
-
-    if not shapefile.exists():
-        print(f"   ⚠️ Contours shapefile not found: {shapefile}")
+def upload_parcel_boundaries(county_name, data_dir):
+    print("📦 Parcel Boundaries...")
+    folder = get_county_folder(county_name)
+    slug = county_slug(county_name)
+    part = county_name.split()[0].lower()
+    shp = folder / "County Shapefiles" / f"nc_{part}_parcels_poly.shp"
+    if not shp.exists():
+        print(f"   ⚠️ Parcel shapefile not found: {shp}")
         return False
-
-    print(f"   ℹ️ Converting pre-simplified shapefile (from Skill 11) to GeoJSON...")
-
-    # Convert to GeoJSON
-    temp_file = plotting_tool_data_dir / f"{county_clean}_contours_temp.geojson"
-
-    if not convert_shapefile_to_geojson(str(shapefile), str(temp_file)):
-        return False
-
-    # Compress contours as single file (apply 5x geometric simplification to reduce size)
     try:
-        # Read to get feature count
-        gdf = gpd.read_file(str(temp_file))
-        total_features = len(gdf)
-
-        # Apply 5x geometric simplification to reduce vertices (96.9% reduction typical)
-        # Tolerance: 0.000225 degrees = 5x * 0.000045 degrees (5m at NC latitude)
-        print(f"   Applying 5x geometric simplification to GeoJSON...")
-        tolerance_degrees = 0.000225
-        gdf['geometry'] = gdf.geometry.simplify(tolerance_degrees)
-        gdf.to_file(str(temp_file), driver='GeoJSON')
-        print(f"   ✓ Simplification complete")
-
-        # Compress the GeoJSON file with gzip
-        import subprocess
-        import time
-        result = subprocess.run(["gzip", "-9", str(temp_file)], check=True, capture_output=True)
-
-        # Wait for gzip to complete and file to be written to disk
-        gz_file = temp_file.with_suffix('.geojson.gz')
-        max_wait = 30  # seconds
-        waited = 0
-        while not gz_file.exists() and waited < max_wait:
-            time.sleep(0.5)
-            waited += 0.5
-
-        if not gz_file.exists():
-            raise FileNotFoundError(f"Gzip compression failed, output file not found: {gz_file}")
-
-        # Verify file has content
-        gz_size = gz_file.stat().st_size
-        if gz_size == 0:
-            raise ValueError(f"Gzip file is empty: {gz_file}")
-
-        # Move to final location
-        output_file = plotting_tool_data_dir / f"{county_clean}_contours.geojson"
-        final_file = output_file.with_suffix('.geojson.gz')
-        import shutil
-        shutil.move(str(gz_file), str(final_file))
-
-        # Verify final file exists and has content
-        if not final_file.exists():
-            raise FileNotFoundError(f"Failed to move file to final location: {final_file}")
-
-        final_size_mb = final_file.stat().st_size / (1024**2)
-
-        print(f"   ✓ {final_file.name} ({total_features:,} contours, {final_size_mb:.1f} MB)")
-        print(f"   (5ft contours, 5x downsampling + 5x geometric simplification, 5m tolerance)")
-
+        gdf = gpd.read_file(str(shp))
+        out = data_dir / f"{slug}_parcels.pmtiles"
+        n = write_pmtiles(gdf, out, layer="parcels", keep_fields=[], maxzoom=15)
+        if n == 0:
+            print("   ⚠️ No valid parcel geometry")
+            return False
+        _layer_done(out, "parcels", n)
         return True
-
     except Exception as e:
         print(f"   ❌ Error: {e}")
-        import traceback
-        traceback.print_exc()
         return False
 
 
-def git_commit_and_push(plotting_tool_path, county_name=None):
-    """Commit and push changes to git main/master"""
-    print(f"\n📤 Committing and pushing to git...")
+# Common contour-elevation field names -> normalize to 'elevation' (what the
+# map's contour labels read).
+_ELEV_FIELDS = ["elevation", "Elevation", "ELEV", "Elev", "CONTOUR", "Contour",
+                "ContourEle", "CONTOURELE", "ELEVATION"]
 
+
+def upload_contours(county_name, data_dir):
+    print("⛰️ Contours...")
+    folder = get_county_folder(county_name)
+    slug = county_slug(county_name)
+    part = county_name.split()[0].lower()
+    cdir = folder / "County Contours"
+    shp = cdir / f"{part.upper()}_5ft_Contours.shp"
+    if not shp.exists():
+        # tolerate other naming
+        cands = list(cdir.glob("*ontour*.shp")) if cdir.exists() else []
+        if not cands:
+            print(f"   ⚠️ Contours shapefile not found in {cdir}")
+            return False
+        shp = cands[0]
+    try:
+        gdf = gpd.read_file(str(shp))
+        elev = next((f for f in _ELEV_FIELDS if f in gdf.columns), None)
+        keep = []
+        if elev:
+            if elev != "elevation":
+                gdf = gdf.rename(columns={elev: "elevation"})
+            keep = ["elevation"]
+        else:
+            print("   ⚠️ No elevation field found; writing geometry-only contours")
+        out = data_dir / f"{slug}_contours.pmtiles"
+        n = write_pmtiles(gdf, out, layer="contours", keep_fields=keep, maxzoom=14)
+        if n == 0:
+            print("   ⚠️ No valid contour geometry")
+            return False
+        _layer_done(out, "contours", n)
+        return True
+    except Exception as e:
+        print(f"   ❌ Error: {e}")
+        return False
+
+
+def git_commit_and_push(plotting_tool_path, county_name):
+    print("\n📤 Committing and pushing to git...")
     try:
         os.chdir(plotting_tool_path)
-
-        # Add only compressed files and small files to avoid large file limits
-        # Add compressed .gz/.bz2 files and geojson files under 100MB
-        data_dir = Path("static/data")
-        files_to_add = []
-
-        for f in data_dir.glob("*"):
-            if f.is_file():
-                size_mb = f.stat().st_size / (1024**2)
-                # Add .gz/.bz2 compressed files or small .geojson files (not uncompressed large ones)
-                if f.suffix in [".gz", ".bz2"] or (f.suffix == ".geojson" and size_mb < 100):
-                    files_to_add.append(str(f))
-
-        if not files_to_add:
-            print(f"   ⚠️ No files to add (all files too large)")
+        slug = county_slug(county_name)
+        files = sorted(Path("static/data").glob(f"{slug}_*.pmtiles"))
+        if not files:
+            print("   ⚠️ No PMTiles produced to stage")
             return False
+        print(f"   Staging {len(files)} PMTiles...")
+        for f in files:
+            print(f"   • {f.name} ({f.stat().st_size/1024**2:.1f} MB)")
+            subprocess.run(["git", "add", str(f)], check=True, capture_output=True)
 
-        # Verify files exist and have content before staging
-        print(f"   Verifying {len(files_to_add)} files have content...")
-        for f in files_to_add:
-            fpath = Path(f)
-            if not fpath.exists():
-                raise FileNotFoundError(f"File missing: {f}")
-            size = fpath.stat().st_size
-            if size == 0:
-                raise ValueError(f"File is empty: {f}")
-            size_mb = size / (1024**2)
-            print(f"   ✓ {fpath.name} ({size_mb:.1f} MB)")
-
-        # Stage files
-        print(f"   Staging files...")
-        for f in files_to_add:
-            subprocess.run(["git", "add", f], check=True, capture_output=True)
-
-        # Commit with county-specific message
-        if county_name:
-            # Clean up county name for commit message
-            county_display = county_name.replace("_COUNTY", "").replace(" COUNTY", "").title()
-            commit_msg = f"feat: {county_display} County uploaded"
-        else:
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            commit_msg = f"feat: upload county data layers to plotting tool ({timestamp})"
-        print(f"   Committing...")
+        county_display = county_name.replace("_COUNTY", "").replace(" COUNTY", "").title()
+        commit_msg = f"feat: {county_display} County map layers uploaded (pmtiles)"
         subprocess.run(["git", "commit", "-m", commit_msg], check=True, capture_output=True)
-
-        # Push to main/master
-        print(f"   Pushing to origin/master...")
         subprocess.run(["git", "push", "origin", "master"], check=True, capture_output=True)
-
-        print(f"   ✓ Committed and pushed to main/master")
+        print("   ✓ Committed and pushed to master")
         return True
-
     except subprocess.CalledProcessError as e:
         print(f"   ⚠️ Git error: {e}")
         return False
@@ -557,59 +297,37 @@ def main():
         sys.exit(1)
 
     county_name = sys.argv[1].strip()
+    print(f"📤 Uploading {county_name} map layers (PMTiles) to PlottingTool...")
+    print("=" * 80)
 
-    print(f"📤 Uploading {county_name} data to PlottingTool...")
-    print(f"=" * 80)
-
-    # Define paths
     plotting_tool_path = Path.home() / ".openclaw/workspace/projects/PlottingTool"
-    plotting_tool_data_dir = plotting_tool_path / "static/data"
-
-    if not plotting_tool_data_dir.exists():
-        print(f"❌ PlottingTool data directory not found: {plotting_tool_data_dir}")
+    data_dir = plotting_tool_path / "static/data"
+    if not data_dir.exists():
+        print(f"❌ PlottingTool data directory not found: {data_dir}")
         sys.exit(1)
 
-    # Track results
     results = {
-        "County Boundaries": False,
-        "Wetlands": False,
-        "FEMA Flood": False,
-        "Soil": False,
-        "Parcel Boundaries": False,
-        "Sewer": False,
-        "Git Push": False
+        "Parcel Boundaries": upload_parcel_boundaries(county_name, data_dir),
+        "Wetlands": upload_wetlands(county_name, data_dir),
+        "Soil": upload_soil_data(county_name, data_dir),
+        "FEMA Flood": upload_fema_layers(county_name, data_dir),
+        "Contours": upload_contours(county_name, data_dir),
     }
-
-    # Upload each layer
-    results["County Boundaries"] = upload_county_boundaries(county_name, plotting_tool_data_dir)
-    results["Wetlands"] = upload_wetlands(county_name, plotting_tool_data_dir)
-    results["FEMA Flood"] = upload_fema_layers(county_name, plotting_tool_data_dir)
-    results["Soil"] = upload_soil_data(county_name, plotting_tool_data_dir)
-    if results["Soil"]:
-        document_soil_colors(county_name, plotting_tool_data_dir)
-    results["Parcel Boundaries"] = upload_parcel_boundaries(county_name, plotting_tool_data_dir)
-    results["Sewer"] = upload_sewer_data(county_name, plotting_tool_data_dir)
-
-    # Git commit and push
     results["Git Push"] = git_commit_and_push(plotting_tool_path, county_name)
 
-    # Summary
-    print(f"\n" + "=" * 80)
-    print(f"📊 Upload Summary:")
-    print(f"=" * 80)
+    print("\n" + "=" * 80)
+    print("📊 Upload Summary:")
+    print("=" * 80)
+    for layer, ok in results.items():
+        print(f"{'✅' if ok else '⚠️'} {layer}")
 
-    for layer, success in results.items():
-        status = "✅" if success else "⚠️"
-        print(f"{status} {layer}")
-
-    # Overall status
-    all_success = all(results.values())
-
-    if all_success:
-        print(f"\n✅ All layers uploaded and pushed to git successfully!")
+    # Success if at least one layer built and the push went through.
+    built = any(v for k, v in results.items() if k != "Git Push")
+    if built and results["Git Push"]:
+        print("\n✅ Layers uploaded and pushed to master!")
         sys.exit(0)
     else:
-        print(f"\n⚠️ Some layers failed to upload, check details above")
+        print("\n⚠️ Some layers failed — check details above")
         sys.exit(1)
 
 

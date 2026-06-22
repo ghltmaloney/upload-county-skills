@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
-Upload Only Parcel Boundaries to PlottingTool
+Upload Only Parcel Boundaries to PlottingTool (PMTiles)
 
-Converts parcel shapefile to GeoJSON, optionally compresses it, and pushes to git.
+Converts the parcel shapefile straight to a PMTiles vector tileset and pushes
+to git. The plotting tool serves parcel boundaries as PMTiles (vector tiles),
+NOT GeoJSON, so this produces `{county}_parcels.pmtiles`.
 
 Usage:
     python3 run.py "[COUNTY_NAME]"
@@ -11,34 +13,54 @@ Example:
     python3 run.py "DURHAM COUNTY"
 
 Output:
-    - Uploads GeoJSON to /home/artie/.openclaw/workspace/projects/PlottingTool/static/data/
+    - Writes {county}_parcels.pmtiles to PlottingTool/static/data/
     - Commits and pushes to git master
+
+Requirements:
+    - pyogrio with the PMTiles driver (GDAL >= 3.8 built with PMTiles support)
+    - geopandas
 """
 
 import sys
 import os
 import subprocess
-import json
-import gzip
 from pathlib import Path
-from datetime import datetime
 
 try:
     import geopandas as gpd
-    import pandas as pd
+    import pyogrio
 except ImportError:
-    print("❌ geopandas required. Install with: pip install geopandas")
+    print("❌ geopandas + pyogrio (with PMTiles driver) required. "
+          "Install with: pip install 'pyogrio>=0.8' geopandas")
     sys.exit(1)
 
 
-def convert_timestamps_in_gdf(gdf):
-    """Convert Timestamp objects to ISO strings in GeoDataFrame"""
-    for col in gdf.columns:
-        if gdf[col].dtype == 'object':
-            gdf[col] = gdf[col].apply(
-                lambda x: x.isoformat() if isinstance(x, pd.Timestamp) else x
-            )
-    return gdf
+# --- Shared PMTiles format (matches every layer already in the plotting tool) --
+#   * reprojected to EPSG:4326
+#   * only the fields the map actually needs (parcels = geometry only)
+#   * gzip-compressed tiles + per-zoom simplification (lossless at display res)
+#   * minzoom 6; maxzoom 15 for parcels (other layers use 14)
+def write_pmtiles(gdf, out_path, layer, keep_fields, maxzoom=14):
+    """Write a GeoDataFrame as a drop-in plotting-tool PMTiles layer.
+    Returns the number of features written (0 if nothing valid)."""
+    if gdf.crs is not None and gdf.crs.to_epsg() != 4326:
+        gdf = gdf.to_crs(4326)
+    gdf = gdf[gdf.geometry.notna() & ~gdf.geometry.is_empty]
+    if len(gdf) == 0:
+        return 0
+    gname = gdf.geometry.name
+    cols = [c for c in keep_fields if c in gdf.columns] + [gname]
+    gdf = gdf[cols].copy()
+
+    tmp = str(out_path) + ".tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    pyogrio.write_dataframe(
+        gdf, tmp, driver="PMTiles", layer=layer,
+        dataset_options={"MINZOOM": "6", "MAXZOOM": str(maxzoom), "SIMPLIFICATION": "4"},
+    )
+    os.replace(tmp, str(out_path))
+    return len(gdf)
 
 
 def get_county_folder(county_name):
@@ -49,9 +71,9 @@ def get_county_folder(county_name):
     return Path.home() / "Desktop" / county_folder_name
 
 
-def upload_parcel_boundaries(county_name, plotting_tool_data_dir, compress=True):
-    """Upload parcel boundaries layer"""
-    print(f"📦 Uploading Parcel Boundaries...")
+def upload_parcel_boundaries(county_name, plotting_tool_data_dir):
+    """Convert the parcel shapefile to a PMTiles vector tileset."""
+    print(f"📦 Building Parcel Boundaries PMTiles...")
 
     county_folder = get_county_folder(county_name)
     county_clean = county_name.replace(" COUNTY", "").replace("_COUNTY", "").replace(" ", "").lower()
@@ -65,61 +87,18 @@ def upload_parcel_boundaries(county_name, plotting_tool_data_dir, compress=True)
         return False
 
     try:
-        # Read and convert shapefile to GeoJSON
         print(f"   Reading shapefile: {shapefile.name}")
         gdf = gpd.read_file(str(shapefile))
 
-        # Ensure WGS84 (EPSG:4326)
-        if gdf.crs and gdf.crs.to_epsg() != 4326:
-            print(f"   Reprojecting to WGS84...")
-            gdf = gdf.to_crs(epsg=4326)
+        output_file = plotting_tool_data_dir / f"{county_clean}_parcels.pmtiles"
+        print(f"   Writing PMTiles (layer='parcels', z6-15, geometry only)...")
+        n = write_pmtiles(gdf, output_file, layer="parcels", keep_fields=[], maxzoom=15)
+        if n == 0:
+            print(f"   ❌ No valid geometry to write")
+            return False
 
-        # Convert Timestamp objects to strings to avoid JSON serialization errors
-        gdf = convert_timestamps_in_gdf(gdf)
-
-        output_file = plotting_tool_data_dir / f"{county_clean}_parcels.geojson"
-        print(f"   Converting to GeoJSON...")
-        gdf.to_file(str(output_file), driver='GeoJSON')
-
-        file_size_mb = output_file.stat().st_size / (1024**2)
-        print(f"   ✓ Created: {output_file.name} ({len(gdf):,} features, {file_size_mb:.1f} MB)")
-
-        # Compress if requested and file is over 50MB
-        if compress and file_size_mb > 50:
-            print(f"   Compressing (file > 50MB)...")
-            try:
-                subprocess.run(["gzip", "-k", str(output_file)], check=True, capture_output=True)
-                gz_file = output_file.with_suffix('.geojson.gz')
-                gz_size = gz_file.stat().st_size / (1024**2)
-                print(f"   ✓ Compressed: {gz_file.name} ({gz_size:.1f} MB)")
-
-                # If compressed file is over 100MB, simplify and recompress
-                if gz_size > 100:
-                    print(f"   ⚠️ Compressed file exceeds 100MB ({gz_size:.1f} MB)")
-                    print(f"   Simplifying geometries (tolerance: 0.005°)...")
-
-                    # Read GeoJSON, simplify, and rewrite
-                    gdf_simplified = gpd.read_file(str(output_file))
-                    gdf_simplified['geometry'] = gdf_simplified.geometry.simplify(0.005)
-                    gdf_simplified = convert_timestamps_in_gdf(gdf_simplified)
-                    gdf_simplified.to_file(str(output_file), driver='GeoJSON')
-
-                    print(f"   ✓ Simplified {len(gdf_simplified):,} features")
-
-                    # Recompress
-                    gz_file.unlink()  # Remove old .gz
-                    print(f"   Recompressing...")
-                    subprocess.run(["gzip", "-k", str(output_file)], check=True, capture_output=True)
-                    new_gz_size = gz_file.stat().st_size / (1024**2)
-                    print(f"   ✓ Recompressed: {gz_file.name} ({new_gz_size:.1f} MB)")
-
-                # Remove uncompressed version
-                output_file.unlink()
-                print(f"   ✓ Removed uncompressed version")
-            except Exception as e:
-                print(f"   ⚠️ Compression failed: {e}")
-                print(f"   ✓ Keeping uncompressed: {output_file.name}")
-
+        size_mb = output_file.stat().st_size / (1024**2)
+        print(f"   ✓ Created: {output_file.name} ({n:,} features, {size_mb:.1f} MB)")
         return True
 
     except Exception as e:
@@ -130,21 +109,18 @@ def upload_parcel_boundaries(county_name, plotting_tool_data_dir, compress=True)
 
 
 def git_commit_and_push(plotting_tool_path, county_name):
-    """Commit and push parcel boundaries to git"""
+    """Commit and push the parcel PMTiles to git master."""
     print(f"\n📤 Committing and pushing to git...")
 
     try:
         os.chdir(plotting_tool_path)
 
-        # Stage parcel files only
         data_dir = Path("static/data")
         county_clean = county_name.replace(" COUNTY", "").replace("_COUNTY", "").replace(" ", "").lower()
 
-        # Find parcel files for this county
-        parcel_files = list(data_dir.glob(f"{county_clean}_parcels*"))
-
+        parcel_files = list(data_dir.glob(f"{county_clean}_parcels.pmtiles"))
         if not parcel_files:
-            print(f"   ⚠️ No parcel files found to stage")
+            print(f"   ⚠️ No parcel PMTiles found to stage")
             return False
 
         print(f"   Staging {len(parcel_files)} file(s)...")
@@ -152,13 +128,11 @@ def git_commit_and_push(plotting_tool_path, county_name):
             print(f"   • {f.name}")
             subprocess.run(["git", "add", str(f)], check=True, capture_output=True)
 
-        # Create commit message
         county_display = county_name.replace("_COUNTY", "").replace(" COUNTY", "").title()
-        commit_msg = f"feat: add {county_display} County parcel boundaries layer"
+        commit_msg = f"feat: add {county_display} County parcel boundaries layer (pmtiles)"
 
         print(f"   Committing...")
         subprocess.run(["git", "commit", "-m", commit_msg], check=True, capture_output=True)
-
         print(f"   Pushing to origin/master...")
         subprocess.run(["git", "push", "origin", "master"], check=True, capture_output=True)
 
@@ -181,10 +155,9 @@ def main():
 
     county_name = sys.argv[1].strip()
 
-    print(f"📦 Uploading {county_name} parcel boundaries to PlottingTool...")
+    print(f"📦 Uploading {county_name} parcel boundaries (PMTiles) to PlottingTool...")
     print(f"=" * 80)
 
-    # Define paths
     plotting_tool_path = Path.home() / ".openclaw/workspace/projects/PlottingTool"
     plotting_tool_data_dir = plotting_tool_path / "static/data"
 
@@ -192,19 +165,16 @@ def main():
         print(f"❌ PlottingTool data directory not found: {plotting_tool_data_dir}")
         sys.exit(1)
 
-    # Upload parcel boundaries
     success_upload = upload_parcel_boundaries(county_name, plotting_tool_data_dir)
 
-    # Git commit and push
     success_git = False
     if success_upload:
         success_git = git_commit_and_push(plotting_tool_path, county_name)
 
-    # Summary
     print(f"\n" + "=" * 80)
     print(f"📊 Upload Summary:")
     print(f"=" * 80)
-    print(f"{'✅' if success_upload else '❌'} Parcel Boundaries Upload")
+    print(f"{'✅' if success_upload else '❌'} Parcel Boundaries PMTiles")
     print(f"{'✅' if success_git else '❌'} Git Push")
 
     if success_upload and success_git:
