@@ -99,7 +99,7 @@ def extract_shapefile(county_name):
         # Process start time
         # Determine county folder name (replace spaces with underscores)
         county_folder_name = county_name.upper().replace(' ', '_')
-        county_folder = os.path.join("/home/artie/Desktop", county_folder_name)
+        county_folder = os.path.join(os.path.join(os.path.expanduser("~"), "Desktop"), county_folder_name)
         shapefile_folder = os.path.join(county_folder, "County Shapefiles")
 
         # Validate folder exists
@@ -207,6 +207,13 @@ def extract_shapefile(county_name):
         city_lower = df['City'].str.lower()
         mask_city = ~city_lower.str.contains('county|jurisdiction', na=False)
         df.loc[~mask_city, 'City'] = ''
+
+        # Normalize text columns to strings so NaN/float values don't break the
+        # joins below (some source records have empty owner/mailing fields).
+        for _c in ['Owner 1 Name', 'Owner 2 Name', 'Mailing Address',
+                   'Mailing City', 'Mailing State', 'Mailing Zip Code']:
+            if _c in df.columns:
+                df[_c] = df[_c].fillna('').astype(str).replace('nan', '').str.strip()
 
         # Full Owner Name: concat Owner 1 Name and Owner 2 Name
         df['Full Owner Name'] = df.apply(

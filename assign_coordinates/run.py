@@ -28,7 +28,7 @@ def assign_coordinates(county_name):
     try:
         # Setup paths
         county_folder_name = county_name.upper().replace(' ', '_')
-        county_folder = os.path.join("/home/artie/Desktop", county_folder_name)
+        county_folder = os.path.join(os.path.join(os.path.expanduser("~"), "Desktop"), county_folder_name)
         shapefile_folder = os.path.join(county_folder, "County Shapefiles")
 
         # Find the CSV file (most recent)
@@ -103,25 +103,23 @@ def assign_coordinates(county_name):
         else:
             print(f"✓ Using column '{apn_col}' for APN matching", flush=True)
 
+        # Precompute APN -> centroid once (O(1) lookups instead of an O(n*m)
+        # per-row scan of the whole shapefile, which is impractical for large
+        # counties).
+        _apns = gdf[apn_col].astype(str).str.strip()
+        _cents = gdf.geometry.centroid
+        apn_to_centroid = {}
+        for _apn, _c in zip(_apns, _cents):
+            if _apn and _apn not in apn_to_centroid and _c is not None and not _c.is_empty:
+                apn_to_centroid[_apn] = (float(_c.y), float(_c.x))
+
         for i in tqdm(range(len(df)), desc="Assigning coordinates", unit="parcel"):
             apn_str = str(df.loc[df.index[i], 'APN']).strip()
-
-            # Find matching parcel in shapefile
-            matching = gdf[gdf[apn_col].astype(str).str.strip() == apn_str]
-
-            if len(matching) > 0:
-                # Get centroid
-                geom = matching.geometry.iloc[0]
-                centroid = geom.centroid
-
-                # Assign coordinates as floats
-                df.at[df.index[i], 'Latitude'] = float(centroid.y)
-                df.at[df.index[i], 'Longitude'] = float(centroid.x)
+            hit = apn_to_centroid.get(apn_str)
+            if hit:
+                df.at[df.index[i], 'Latitude'] = hit[0]
+                df.at[df.index[i], 'Longitude'] = hit[1]
                 coordinates_assigned += 1
-
-            # Checkpoint: save every 1000 rows
-            if (i + 1) % 1000 == 0:
-                df.to_csv(csv_path, index=False, float_format='%.8f')
 
         # Ensure columns are float before saving
         df['Latitude'] = pd.to_numeric(df['Latitude'], errors='coerce')

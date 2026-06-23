@@ -27,7 +27,7 @@ def organize_owner_names(county_name):
     try:
         # Setup paths
         county_folder_name = county_name.upper().replace(' ', '_')
-        county_folder = os.path.join("/home/artie/Desktop", county_folder_name)
+        county_folder = os.path.join(os.path.join(os.path.expanduser("~"), "Desktop"), county_folder_name)
 
         # Find the CSV file (most recent)
         csv_files = [f for f in os.listdir(county_folder) if f.startswith(f"NC_{county_folder_name}") and f.endswith('.csv')]
@@ -41,16 +41,24 @@ def organize_owner_names(county_name):
 
         # Load CSV
         print(f"📂 Loading CSV...", flush=True)
-        df = pd.read_csv(csv_path, dtype={'APN': str})
+        # Read zip-like columns as text so numeric ZIPs ("29307") don't
+        # round-trip through float and gain a trailing ".0".
+        df = pd.read_csv(csv_path, dtype={'APN': str, 'Zip Code': str,
+                                          'Mailing Zip Code': str, 'tags': str})
         print(f"✅ Loaded {len(df)} parcels", flush=True)
 
         # Company designations to check (lowercase)
         county_part = county_name.split()[0].lower()
         company_designations = ['llc', 'ltd', 'corp', 'partnership', 'trust', 'family', 'brothers', 'propert', 'inc', 'church', 'liv ', '&', 'revoc', 'group', '/', 'minist', 'hous', 'invest', county_part, 'construct', 'partne', 'holdin', 'concret', 'united', 'christ', ' and ', 'member', 'comp', 'apart', 'home', 'real', 'lp', 'heir', ' tr', ' rev', 'develop', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ' co ', 'founda', 'preser', 'street', 'catholic', 'baptist', 'solut', ' tel ', 'servi', 'presby', 'nation', 'evange', 'profess', 'dist', ':', 'commun', 'stora', 'inv', 'apost', ' the ']
 
-        # Clear Last Name columns to re-process with cleaning
-        df['Owner 1 Last Name'] = ''
-        df['Owner 2 Last Name'] = ''
+        # Clear/normalize the name-part columns to string dtype so string
+        # assignments below don't fail when the CSV read them as float (empty).
+        for _c in ['Owner 1 Last Name', 'Owner 2 Last Name',
+                   'Owner 1 First Name', 'Owner 2 First Name']:
+            df[_c] = ''
+        for _c in ['Owner 1 Name', 'Owner 2 Name']:
+            if _c in df.columns:
+                df[_c] = df[_c].fillna('').astype(str).replace('nan', '')
 
         # First pass: Clean ALL owner names (remove unwanted terms, save back to same column)
         print(f"🏢 Cleaning owner names...", flush=True)

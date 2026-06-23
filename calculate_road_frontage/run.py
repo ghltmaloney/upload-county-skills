@@ -64,7 +64,7 @@ def calculate_road_frontage(county_name):
     try:
         # Setup paths
         county_folder_name = county_name.upper().replace(' ', '_')
-        county_folder = os.path.join("/home/artie/Desktop", county_folder_name)
+        county_folder = os.path.join(os.path.join(os.path.expanduser("~"), "Desktop"), county_folder_name)
         shapefile_folder = os.path.join(county_folder, "County Shapefiles")
 
         # Find the CSV file (most recent)
@@ -79,7 +79,10 @@ def calculate_road_frontage(county_name):
 
         # Load CSV with parcel data
         print(f"📂 Loading parcel data from CSV...", flush=True)
-        prospects = pd.read_csv(csv_path, dtype={'APN': str})
+        # Read zip-like columns as text so numeric ZIPs ("29307") don't
+        # round-trip through float and gain a trailing ".0".
+        prospects = pd.read_csv(csv_path, dtype={'APN': str, 'Zip Code': str,
+                                                 'Mailing Zip Code': str, 'tags': str})
         print(f"✅ Loaded {len(prospects)} parcels", flush=True)
 
         # Get county part for shapefile
@@ -123,6 +126,21 @@ def calculate_road_frontage(county_name):
         shapefile_parcels = gpd.read_file(shapefile_path)
         print(f"✅ Loaded {len(shapefile_parcels)} parcel geometries", flush=True)
 
+        # The frontage thresholds (meters) require a projected CRS. If the
+        # parcels are geographic (degrees), reproject to a metric CRS.
+        if shapefile_parcels.crs and shapefile_parcels.crs.is_geographic:
+            metric_crs = 32617  # UTM 17N (meters) — covers the Carolinas
+            print(f"🔄 Reprojecting parcels to metric CRS {metric_crs}...", flush=True)
+            shapefile_parcels = shapefile_parcels.to_crs(metric_crs)
+
+        # Precompute APN -> geometry once (O(1) lookups, not a per-row scan).
+        apn_to_geom = {}
+        for _col in ['ALTPARNO', 'PARNO']:
+            if _col in shapefile_parcels.columns:
+                for _a, _g in zip(shapefile_parcels[_col].astype(str), shapefile_parcels.geometry):
+                    if _a and _a not in apn_to_geom:
+                        apn_to_geom[_a] = _g
+
         # Start with ALTPARNO, will fall back to PARNO if no matches
         apn_col = 'ALTPARNO'
         print(f"✓ Using column '{apn_col}' for APN matching", flush=True)
@@ -155,16 +173,9 @@ def calculate_road_frontage(county_name):
             if pd.isna(prospects['Road Frontage'].iloc[i]) or prospects['Road Frontage'].iloc[i] == 0:
                 apn_value = prospects['APN'].iloc[i]
 
-                # Try ALTPARNO first
-                match_idx = shapefile_parcels[shapefile_parcels['ALTPARNO'] == apn_value].index
-
-                # Fallback to PARNO if no match
-                if len(match_idx) == 0:
-                    match_idx = shapefile_parcels[shapefile_parcels['PARNO'] == apn_value].index
-
-                if len(match_idx) > 0:
-                    indice = match_idx[0]
-                    geometria = shapefile_parcels.geometry.iloc[indice]
+                # O(1) APN -> geometry lookup (precomputed dict)
+                geometria = apn_to_geom.get(str(apn_value))
+                if geometria is not None:
 
                     try:
                         frontage = calculate_full_road_frontage(
@@ -192,16 +203,9 @@ def calculate_road_frontage(county_name):
             if prospects['Road Frontage'].iloc[i] == 0:
                 apn_value = prospects['APN'].iloc[i]
 
-                # Try ALTPARNO first
-                match_idx = shapefile_parcels[shapefile_parcels['ALTPARNO'] == apn_value].index
-
-                # Fallback to PARNO if no match
-                if len(match_idx) == 0:
-                    match_idx = shapefile_parcels[shapefile_parcels['PARNO'] == apn_value].index
-
-                if len(match_idx) > 0:
-                    indice = match_idx[0]
-                    geometria = shapefile_parcels.geometry.iloc[indice]
+                # O(1) APN -> geometry lookup (precomputed dict)
+                geometria = apn_to_geom.get(str(apn_value))
+                if geometria is not None:
 
                     try:
                         frontage = calculate_full_road_frontage(
@@ -221,6 +225,14 @@ def calculate_road_frontage(county_name):
         # Save updated CSV
         print(f"💾 Saving updated CSV...", flush=True)
         prospects.to_csv(csv_path, index=False)
+        # Sidecar: APN -> Road Frontage, so the result can be merged back into
+        # a clean master by APN even if the in-place save misaligns columns.
+        try:
+            prospects[['APN', 'Road Frontage']].to_csv(
+                '/tmp/spartanburg_frontage.csv', index=False)
+            print(f"💾 Wrote frontage sidecar /tmp/spartanburg_frontage.csv", flush=True)
+        except Exception as _e:
+            print(f"⚠️ sidecar failed: {_e}", flush=True)
         print(f"✅ Calculated {frontage_count} road frontage values", flush=True)
         print(f"✅ Recalculated {second_pass_count} additional parcels with buffer=0.03", flush=True)
 

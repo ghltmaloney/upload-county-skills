@@ -6,6 +6,7 @@ Uses pygris to fetch official US Census Bureau data (ZCTA5 and Places)
 
 import geopandas as gpd
 import pandas as pd
+import numpy as np
 import json
 import os
 import sys
@@ -36,7 +37,7 @@ def assign_zipcodes(county_name):
     try:
         # Setup paths
         county_folder_name = county_name.upper().replace(' ', '_')
-        county_folder = os.path.join("/home/artie/Desktop", county_folder_name)
+        county_folder = os.path.join(os.path.join(os.path.expanduser("~"), "Desktop"), county_folder_name)
 
         # Find the CSV file (most recent)
         csv_files = [f for f in os.listdir(county_folder) if f.startswith(f"NC_{county_folder_name}") and f.endswith('.csv')]
@@ -69,7 +70,7 @@ def assign_zipcodes(county_name):
         # Try 2010 with cb=False (only option available)
         try:
             print(f"  • Downloading 2010 ZCTA5...")
-            zctas_nc = pygris.zctas(state="NC", cb=False, year=2010)
+            zctas_nc = pygris.zctas(state="SC", cb=False, year=2010)
             if zctas_nc.crs is None:
                 zctas_nc = zctas_nc.set_crs("EPSG:4269")
             zctas_nc = zctas_nc.to_crs(gdf_points.crs)
@@ -83,7 +84,7 @@ def assign_zipcodes(county_name):
         # Download Places (cities/towns) for North Carolina
         print(f"📥 Downloading Places (cities) from US Census...")
         try:
-            places_nc = pygris.places(state="NC", cb=True, year=2021)
+            places_nc = pygris.places(state="SC", cb=True, year=2021)
             places_nc = places_nc.to_crs(gdf_points.crs)
             print(f"✅ Downloaded {len(places_nc)} places")
         except Exception as e:
@@ -102,29 +103,43 @@ def assign_zipcodes(county_name):
 
         print(f"🔍 Processing {len(gdf_points)} parcels...")
 
+        # Spatial join that CANNOT drop or misalign df rows: tag each point with
+        # a stable row id, sjoin, dedupe per row, then map values back by row id
+        # so the result is always exactly len(df) values in order.
+        def _assign_by_point(target_polys, value_col):
+            pts = gpd.GeoDataFrame(
+                {'_rid': range(len(df))},
+                geometry=gpd.points_from_xy(df['Longitude'], df['Latitude']),
+                crs="EPSG:4326",
+            )
+            j = gpd.sjoin(pts, target_polys[[value_col, 'geometry']],
+                          how='left', predicate='intersects')
+            j = j.drop_duplicates('_rid', keep='first')
+            vmap = dict(zip(j['_rid'], j[value_col]))
+            return [vmap.get(i) for i in range(len(df))]
+
+        # Normalize a zip value to a clean string ("29307", never "29307.0"
+        # or NaN). ZCTA codes are categorical, not numbers — keep them as text
+        # so they don't round-trip through float and pick up a trailing ".0".
+        def _clean_zip(v):
+            if v is None or (isinstance(v, float) and pd.isna(v)):
+                return ''
+            try:
+                return str(int(float(v)))
+            except (ValueError, TypeError):
+                return str(v).strip()
+
         # Spatial join for ZCTA5 (zip codes)
         if zctas_nc is not None and len(zctas_nc) > 0 and zcta_col is not None:
             print(f"  • Assigning ZIP codes via spatial join...")
-            result_zip = gpd.sjoin(
-                gdf_points[['geometry']],
-                zctas_nc[[zcta_col, 'geometry']],
-                how='left',
-                predicate='intersects'
-            )
-            df['Zip Code'] = result_zip[zcta_col].values
-            zipcodes_assigned = df['Zip Code'].notna().sum()
+            df['Zip Code'] = [_clean_zip(v) for v in _assign_by_point(zctas_nc, zcta_col)]
+            zipcodes_assigned = int((df['Zip Code'] != '').sum())
             print(f"  ✅ {zipcodes_assigned} zip codes assigned")
 
         # Spatial join for Places (cities)
         if places_nc is not None and len(places_nc) > 0:
             print(f"  • Assigning cities via spatial join...")
-            result_city = gpd.sjoin(
-                gdf_points[['geometry']],
-                places_nc[['NAME', 'geometry']],
-                how='left',
-                predicate='intersects'
-            )
-            df['City'] = result_city['NAME'].values
+            df['City'] = _assign_by_point(places_nc, 'NAME')
             cities_assigned = df['City'].notna().sum()
             print(f"  ✅ {cities_assigned} cities assigned")
 
@@ -150,7 +165,12 @@ def assign_zipcodes(county_name):
             df['Land Value'] = pd.to_numeric(df['Land Value'], errors='coerce')
             df['Acreage'] = pd.to_numeric(df['Acreage'], errors='coerce')
             df['Market Price $/AC - Internal'] = df['Land Value'] / df['Acreage']
-            df['Market Price $/AC - Internal'] = df['Market Price $/AC - Internal'].fillna('')
+            # Acreage == 0 yields inf (not NaN), which fillna() misses and is
+            # invalid downstream — coerce inf to blank along with NaN.
+            df['Market Price $/AC - Internal'] = (
+                df['Market Price $/AC - Internal']
+                .replace([np.inf, -np.inf], np.nan)
+                .fillna(''))
 
         # Save updated CSV
         print(f"💾 Saving updated CSV...")
